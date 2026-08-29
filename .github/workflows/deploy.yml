@@ -1,0 +1,74 @@
+name: Deploy backend
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Build, test and deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test
+        run: npm test -- --runInBand
+
+      - name: Build
+        run: npm run build
+
+      - name: Pack release
+        run: tar -czf delivery-backend.tar.gz package.json package-lock.json dist
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H 193.33.132.14 >> ~/.ssh/known_hosts
+
+      - name: Upload release
+        run: |
+          rsync -az \
+            -e "ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes" \
+            delivery-backend.tar.gz root@193.33.132.14:/tmp/delivery-backend.tar.gz
+
+      - name: Activate release
+        run: |
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes root@193.33.132.14 <<'SSH'
+          set -euo pipefail
+          release_dir="/opt/delivery-backend/releases/${{ github.sha }}"
+          mkdir -p "$release_dir"
+          tar -xzf /tmp/delivery-backend.tar.gz -C "$release_dir"
+          cd "$release_dir"
+          npm ci --omit=dev
+          ln -sfn "$release_dir" /opt/delivery-backend/current
+          systemctl restart delivery-backend
+          systemctl is-active --quiet delivery-backend
+          for attempt in {1..30}; do
+            if curl -fsS http://127.0.0.1:3000/health >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          journalctl -u delivery-backend -n 80 --no-pager
+          exit 1
+          SSH
